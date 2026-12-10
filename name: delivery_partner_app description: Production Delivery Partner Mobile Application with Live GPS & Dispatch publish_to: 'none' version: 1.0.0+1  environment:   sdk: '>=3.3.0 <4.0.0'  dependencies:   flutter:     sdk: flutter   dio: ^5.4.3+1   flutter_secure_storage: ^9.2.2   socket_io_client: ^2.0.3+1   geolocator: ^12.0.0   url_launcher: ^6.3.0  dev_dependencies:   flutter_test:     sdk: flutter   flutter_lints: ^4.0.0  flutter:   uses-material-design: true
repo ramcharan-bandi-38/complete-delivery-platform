@@ -1,0 +1,459 @@
+import 'dart:async';
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:dio/dio.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:socket_io_client/socket_io_client.dart' as io;
+import 'package:geolocator/geolocator.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+void main() {
+  runApp(const DeliveryPartnerApp());
+}
+
+class DeliveryPartnerApp extends StatelessWidget {
+  const DeliveryPartnerApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'QuickDrop Driver',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.teal),
+        useMaterial3: true,
+      ),
+      home: const DriverConsoleScreen(),
+    );
+  }
+}
+
+class DriverConsoleScreen extends StatefulWidget {
+  const DriverConsoleScreen({super.key});
+
+  @override
+  State<DriverConsoleScreen> createState() => _DriverConsoleScreenState();
+}
+
+class _DriverConsoleScreenState extends State<DriverConsoleScreen> {
+  static const String apiBase = String.fromEnvironment(
+    'API_BASE_URL',
+    defaultValue: 'http://10.0.2.2/api/v1',
+  );
+  static const String wsBase = String.fromEnvironment(
+    'WS_BASE_URL',
+    defaultValue: 'http://10.0.2.2',
+  );
+
+  final FlutterSecureStorage _storage = const FlutterSecureStorage();
+  late final Dio _dio;
+  io.Socket? _socket;
+  Timer? _gpsTimer;
+
+  bool _loggedIn = false;
+  bool _isOnline = false;
+  Map<String, dynamic>? _activeOffer;
+  Map<String, dynamic>? _activeDelivery;
+  Map<String, dynamic> _earningsData = {
+    'summary': {'lifetime_earnings': '0.00', 'today_earnings': '0.00', 'pending_payout': '0.00'},
+    'trips': [],
+  };
+
+  final _phoneCtrl = TextEditingController(text: '+91');
+  final _passCtrl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _dio = Dio(BaseOptions(baseUrl: apiBase));
+    _dio.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (options, handler) async {
+          final token = await _storage.read(key: 'driverAccessToken');
+          if (token != null) options.headers['Authorization'] = 'Bearer $token';
+          handler.next(options);
+        },
+      ),
+    );
+    _checkExistingSession();
+  }
+
+  Future<void> _checkExistingSession() async {
+    final token = await _storage.read(key: 'driverAccessToken');
+    if (token != null && token.isNotEmpty) {
+      setState(() => _loggedIn = true);
+      await _connectSocketAndLoadEarnings();
+    }
+  }
+
+  Future<void> _loginDriver() async {
+    try {
+      final res = await _dio.post('/auth/login', data: {
+        'identifier': _phoneCtrl.text.trim(),
+        'password': _passCtrl.text,
+      });
+      if (res.data['user']?['role'] != 'DRIVER') {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Only DRIVER accounts can use this app')),
+          );
+        }
+        return;
+      }
+      await _storage.write(key: 'driverAccessToken', value: res.data['accessToken']);
+      await _storage.write(key: 'driverUser', value: jsonEncode(res.data['user']));
+      setState(() => _loggedIn = true);
+      await _connectSocketAndLoadEarnings();
+    } on DioException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.response?.data?['message']?.toString() ?? 'Login failed')),
+        );
+      }
+    }
+  }
+
+  Future<void> _connectSocketAndLoadEarnings() async {
+    final token = await _storage.read(key: 'driverAccessToken');
+    if (token == null) return;
+
+    _socket?.disconnect();
+    _socket = io.io(
+      '$wsBase/realtime',
+      io.OptionBuilder()
+          .setTransports(['websocket'])
+          .setAuth({'token': token})
+          .enableReconnection()
+          .build(),
+    );
+    _socket?.connect();
+
+    _socket?.on('delivery:offer', (offer) {
+      if (mounted) setState(() => _activeOffer = offer);
+    });
+
+    await _refreshEarnings();
+  }
+
+  Future<void> _refreshEarnings() async {
+    try {
+      final res = await _dio.get('/delivery/driver/earnings');
+      if (mounted) {
+        setState(() {
+          _earningsData = res.data;
+          _isOnline = res.data['profile']?['is_online'] == true;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _toggleOnlineAvailability(bool goOnline) async {
+    LocationPermission perm = await Geolocator.checkPermission();
+    if (perm == LocationPermission.denied) {
+      perm = await Geolocator.requestPermission();
+    }
+    if (perm == LocationPermission.denied || perm == LocationPermission.deniedForever) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Location permission is required to go online')),
+        );
+      }
+      return;
+    }
+
+    final pos = await Geolocator.getCurrentPosition(desiredAccuracy: LocationAccuracy.high);
+
+    try {
+      await _dio.post('/delivery/driver/availability', data: {
+        'isOnline': goOnline,
+        'latitude': pos.latitude,
+        'longitude': pos.longitude,
+      });
+      setState(() => _isOnline = goOnline);
+
+      if (goOnline) {
+        _startPeriodicLocationStream();
+      } else {
+        _gpsTimer?.cancel();
+      }
+    } on DioException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.response?.data?['message']?.toString() ?? 'Status update failed')),
+        );
+      }
+    }
+  }
+
+  void _startPeriodicLocationStream() {
+    _gpsTimer?.cancel();
+    _gpsTimer = Timer.periodic(const Duration(seconds: 4), (_) async {
+      if (!_isOnline || _socket?.connected != true) return;
+      try {
+        final pos = await Geolocator.getCurrentPosition(desiredAccuracy: LocationAccuracy.high);
+        _socket?.emit('driver:location:update', {
+          'lat': pos.latitude,
+          'lng': pos.longitude,
+          'heading': pos.heading,
+          'speedMps': pos.speed,
+          'activeOrderId': _activeDelivery?['id'],
+        });
+      } catch (_) {}
+    });
+  }
+
+  Future<void> _respondOffer(bool accept) async {
+    if (_activeOffer == null) return;
+    final assignmentId = _activeOffer!['assignmentId'];
+    try {
+      if (accept) {
+        final res = await _dio.post('/delivery/assignments/$assignmentId/accept');
+        setState(() {
+          _activeDelivery = {
+            ...res.data['order'],
+            'storeLat': _activeOffer!['storeLat'],
+            'storeLng': _activeOffer!['storeLng'],
+            'dropLat': _activeOffer!['dropLat'],
+            'dropLng': _activeOffer!['dropLng'],
+          };
+          _activeOffer = null;
+        });
+      } else {
+        await _dio.post('/delivery/assignments/$assignmentId/reject');
+        setState(() => _activeOffer = null);
+      }
+    } on DioException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.response?.data?['message']?.toString() ?? 'Offer action failed')),
+        );
+      }
+    }
+  }
+
+  Future<void> _updateDeliveryStatus(String nextStatus) async {
+    if (_activeDelivery == null) return;
+    try {
+      await _dio.patch('/delivery/orders/${_activeDelivery!['id']}/status', data: {
+        'status': nextStatus,
+      });
+      if (nextStatus == 'DELIVERED') {
+        setState(() => _activeDelivery = null);
+        await _refreshEarnings();
+      } else {
+        setState(() => _activeDelivery = {..._activeDelivery!, 'status': nextStatus});
+      }
+    } on DioException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.response?.data?['message']?.toString() ?? 'Status update failed')),
+        );
+      }
+    }
+  }
+
+  Future<void> _launchGoogleMaps(double lat, double lng) async {
+    final uri = Uri.parse('https://www.google.com/maps/dir/?api=1&destination=$lat,$lng&travelmode=driving');
+    if (await canLaunchUrl(uri)) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    }
+  }
+
+  @override
+  void dispose() {
+    _gpsTimer?.cancel();
+    _socket?.disconnect();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_loggedIn) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Delivery Partner Sign In')),
+        body: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            children: [
+              TextField(
+                controller: _phoneCtrl,
+                decoration: const InputDecoration(labelText: 'Registered Phone (+91...)'),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _passCtrl,
+                obscureText: true,
+                decoration: const InputDecoration(labelText: 'Password'),
+              ),
+              const SizedBox(height: 20),
+              ElevatedButton(
+                onPressed: _loginDriver,
+                child: const Text('Sign In as Delivery Partner'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final summary = _earningsData['summary'] as Map<String, dynamic>? ?? {};
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Delivery Partner Console'),
+        actions: [
+          Switch(
+            value: _isOnline,
+            onChanged: _toggleOnlineAvailability,
+          ),
+          IconButton(
+            icon: const Icon(Icons.logout),
+            onPressed: () async {
+              _gpsTimer?.cancel();
+              await _storage.deleteAll();
+              setState(() => _loggedIn = false);
+            },
+          ),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          // Earnings Cards
+          Row(
+            children: [
+              Expanded(
+                child: Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text('Today', style: TextStyle(fontSize: 12)),
+                        Text(
+                          '₹${summary['today_earnings'] ?? '0.00'}',
+                          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              Expanded(
+                child: Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text('Lifetime', style: TextStyle(fontSize: 12)),
+                        Text(
+                          '₹${summary['lifetime_earnings'] ?? '0.00'}',
+                          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+
+          // Incoming Order Offer Card
+          if (_activeOffer != null)
+            Card(
+              color: Colors.teal.shade50,
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'New Order Offer: ${_activeOffer!['orderNumber']}',
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                    ),
+                    Text('Pickup: ${_activeOffer!['storeName']} (${_activeOffer!['distanceToStoreKm']} km)'),
+                    Text('Drop: ${_activeOffer!['dropAddress']}'),
+                    Text('Est. Earning: ₹${_activeOffer!['estimatedEarning']}'),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: ElevatedButton(
+                            onPressed: () => _respondOffer(true),
+                            child: const Text('Accept'),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: () => _respondOffer(false),
+                            child: const Text('Reject'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+          // Active Assigned Delivery Workflow
+          if (_activeDelivery != null)
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Active Order: ${_activeDelivery!['order_number']}',
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                    ),
+                    Text('Current Stage: ${_activeDelivery!['status']}'),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: () => _launchGoogleMaps(
+                            (_activeDelivery!['storeLat'] as num?)?.toDouble() ?? 17.4435,
+                            (_activeDelivery!['storeLng'] as num?)?.toDouble() ?? 78.3772,
+                          ),
+                          icon: const Icon(Icons.store),
+                          label: const Text('Store Map'),
+                        ),
+                        const SizedBox(width: 8),
+                        OutlinedButton.icon(
+                          onPressed: () => _launchGoogleMaps(
+                            (_activeDelivery!['dropLat'] as num?)?.toDouble() ?? 17.4435,
+                            (_activeDelivery!['dropLng'] as num?)?.toDouble() ?? 78.3772,
+                          ),
+                          icon: const Icon(Icons.home),
+                          label: const Text('Drop Map'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    ElevatedButton(
+                      onPressed: () {
+                        final st = _activeDelivery!['status'];
+                        if (st == 'DRIVER_ASSIGNED' || st == 'READY_FOR_PICKUP') {
+                          _updateDeliveryStatus('PICKED_UP');
+                        } else if (st == 'PICKED_UP') {
+                          _updateDeliveryStatus('OUT_FOR_DELIVERY');
+                        } else {
+                          _updateDeliveryStatus('DELIVERED');
+                        }
+                      },
+                      child: const Text('Advance Delivery Status'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
