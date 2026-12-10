@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QuickDrop — Complete Multi-Role Delivery Platform</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --surface: #121931;
+      --surface-2: #182242;
+      --border: #26345e;
+      --text: #eef2ff;
+      --muted: #94a3b8;
+      --primary: #4f46e5;
+      --primary-hover: #6366f1;
+      --success: #10b981;
+      --warning: #f59e0b;
+      --danger: #ef4444;
+      --info: #06b6d4;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      min-height: 100vh;
+    }
+
+    header {
+      background: rgba(18, 25, 49, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      position: sticky;
+      top: 0;
+      z-index: 50;
+    }
+
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-badge {
+      width: 36px; height: 36px; border-radius: 10px;
+      background: linear-gradient(135deg, #4f46e5, #06b6d4);
+      display: grid; place-items: center; font-weight: 800; font-size: 16px; color: #fff;
+    }
+    .brand h1 { font-size: 17px; font-weight: 700; }
+    .brand p { font-size: 11px; color: var(--muted); }
+
+    .role-switcher {
+      display: flex; flex-wrap: wrap; gap: 6px;
+      background: var(--bg); padding: 4px; border-radius: 12px; border: 1px solid var(--border);
+    }
+    .role-btn {
+      border: none; background: transparent; color: var(--muted);
+      padding: 8px 13px; border-radius: 9px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .role-btn.active { background: var(--primary); color: #fff; }
+
+    .container {
+      max-width: 1240px; margin: 0 auto; padding: 20px;
+      display: grid; grid-template-columns: 1fr 320px; gap: 20px;
+    }
+    @media (max-width: 980px) { .container { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 16px; padding: 18px; margin-bottom: 16px;
+    }
+    .card-header {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px;
+    }
+    .card-title { font-size: 15px; font-weight: 700; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 680px) { .grid-2 { grid-template-columns: 1fr; } }
+
+    input, select {
+      width: 100%; background: var(--bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; font-size: 13px;
+    }
+    button { border: none; border-radius: 10px; padding: 9px 14px; font-size: 12px; font-weight: 600; cursor: pointer; }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-success { background: var(--success); color: #052e16; }
+    .btn-ghost { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); }
+
+    .item-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 12px; background: var(--surface-2); border: 1px solid var(--border);
+      border-radius: 12px; margin-bottom: 8px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-badge">QD</div>
+      <div>
+        <h1>QuickDrop Unified Platform</h1>
+        <p>Customer • Delivery Partner • Merchant • Admin</p>
+      </div>
+    </div>
+    <div class="role-switcher" id="roleSwitcher">
+      <button class="role-btn active" data-role="CUSTOMER">Customer</button>
+      <button class="role-btn" data-role="DRIVER">Driver</button>
+      <button class="role-btn" data-role="MERCHANT">Merchant</button>
+      <button class="role-btn" data-role="ADMIN">Admin</button>
+    </div>
+  </header>
+
+  <div class="container">
+    <main id="workspace"></main>
+    <aside>
+      <div class="card">
+        <div class="card-header"><span class="card-title">Live Event Feed</span></div>
+        <div id="logList" class="muted">Ready for actions.</div>
+      </div>
+    </aside>
+  </div>
+
+  <script>
+    const state = {
+      role: (new URLSearchParams(location.search).get('role') || 'CUSTOMER').toUpperCase(),
+      products: [
+        { id: 'p1', name: 'Organic Farm Apples (1kg)', price: 180, stock: 25 },
+        { id: 'p2', name: 'Artisan Sourdough Bread', price: 95, stock: 18 },
+        { id: 'p3', name: 'Cold Pressed Orange Juice', price: 120, stock: 30 },
+        { id: 'p4', name: 'Paneer Tikka Meal Bowl', price: 240, stock: 12 }
+      ],
+      cart: [],
+      orders: [],
+      logs: ['Loaded QuickDrop platform state.']
+    };
+
+    function log(msg) {
+      state.logs.unshift(`[${new Date().toLocaleTimeString()}] ${msg}`);
+      render();
+    }
+
+    function addToCart(id) {
+      const p = state.products.find(x => x.id === id);
+      if (!p || p.stock <= 0) return;
+      const found = state.cart.find(c => c.id === id);
+      if (found) found.qty += 1;
+      else state.cart.push({ id: p.id, name: p.name, price: p.price, qty: 1 });
+      log(`Added ${p.name} to cart.`);
+    }
+
+    function placeOrder() {
+      if (!state.cart.length) return;
+      const total = state.cart.reduce((s, i) => s + i.price * i.qty, 0) + 30;
+      const ord = {
+        id: 'ORD-' + Math.floor(1000 + Math.random() * 9000),
+        total,
+        status: 'PLACED'
+      };
+      state.orders.unshift(ord);
+      state.cart = [];
+      log(`Placed order ${ord.id} (₹${total}).`);
+    }
+
+    function advanceOrder(id, status) {
+      const ord = state.orders.find(o => o.id === id);
+      if (!ord) return;
+      ord.status = status;
+      log(`Order ${ord.id} -> ${status}.`);
+    }
+
+    function render() {
+      document.querySelectorAll('.role-btn').forEach(b => b.classList.toggle('active', b.dataset.role === state.role));
+      const ws = document.getElementById('workspace');
+
+      if (state.role === 'CUSTOMER') {
+        const subtotal = state.cart.reduce((s, i) => s + i.price * i.qty, 0);
+        ws.innerHTML = `
+          <div class="card">
+            <div class="card-header"><span class="card-title">Store Catalog</span></div>
+            <div class="grid-2">
+              ${state.products.map(p => `
+                <div class="item-row">
+                  <div><strong>${p.name}</strong><div class="muted">Stock: ${p.stock}</div></div>
+                  <div><strong>₹${p.price}</strong> <button class="btn-primary" onclick="addToCart('${p.id}')">+ Add</button></div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-header"><span class="card-title">Cart (Subtotal: ₹${subtotal})</span><button class="btn-success" onclick="placeOrder()">Place Order</button></div>
+            ${state.cart.map(i => `<div class="item-row"><span>${i.qty}x ${i.name}</span><strong>₹${i.price * i.qty}</strong></div>`).join('') || '<p class="muted">Cart is empty.</p>'}
+          </div>
+          <div class="card">
+            <div class="card-header"><span class="card-title">My Orders</span></div>
+            ${state.orders.map(o => `<div class="item-row"><strong>${o.id} • ₹${o.total}</strong><span>${o.status}</span></div>`).join('') || '<p class="muted">No orders yet.</p>'}
+          </div>
+        `;
+      } else if (state.role === 'MERCHANT') {
+        ws.innerHTML = `
+          <div class="card">
+            <div class="card-header"><span class="card-title">Merchant Order Queue</span></div>
+            ${state.orders.map(o => `
+              <div class="item-row">
+                <div><strong>${o.id}</strong> • ${o.status}</div>
+                <div>
+                  <button class="btn-success" onclick="advanceOrder('${o.id}', 'MERCHANT_ACCEPTED')">Accept</button>
+                  <button class="btn-primary" onclick="advanceOrder('${o.id}', 'READY_FOR_PICKUP')">Ready</button>
+                </div>
+              </div>
+            `).join('') || '<p class="muted">No orders yet.</p>'}
+          </div>
+        `;
+      } else if (state.role === 'DRIVER') {
+        ws.innerHTML = `
+          <div class="card">
+            <div class="card-header"><span class="card-title">Delivery Partner Active Trips</span></div>
+            ${state.orders.map(o => `
+              <div class="item-row">
+                <div><strong>${o.id}</strong> • ${o.status}</div>
+                <div>
+                  <button class="btn-primary" onclick="advanceOrder('${o.id}', 'PICKED_UP')">Picked Up</button>
+                  <button class="btn-success" onclick="advanceOrder('${o.id}', 'DELIVERED')">Delivered</button>
+                </div>
+              </div>
+            `).join('') || '<p class="muted">No trips yet.</p>'}
+          </div>
+        `;
+      } else {
+        ws.innerHTML = `
+          <div class="card">
+            <div class="card-header"><span class="card-title">Admin Overview</span></div>
+            <p class="muted">Total Orders: ${state.orders.length} • Active Catalog Items: ${state.products.length}</p>
+          </div>
+        `;
+      }
+
+      document.getElementById('logList').innerHTML = state.logs.slice(0, 12).map(l => `<div style="margin-bottom:6px;">${l}</div>`).join('');
+    }
+
+    document.getElementById('roleSwitcher').addEventListener('click', e => {
+      const btn = e.target.closest('.role-btn');
+      if (!btn) return;
+      state.role = btn.dataset.role;
+      render();
+    });
+
+    render();
+  </script>
+</body>
+</html>
